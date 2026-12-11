@@ -423,3 +423,23 @@ export const AgentLog = createHybridModel('AgentLog', mongoose.model('AgentLog',
 export const DemandHistory = createHybridModel('DemandHistory', mongoose.model('DemandHistory', demandHistorySchema));
 export const DeliveryHistory = createHybridModel('DeliveryHistory', mongoose.model('DeliveryHistory', deliveryHistorySchema));
 export const ConfigRule = createHybridModel('ConfigRule', mongoose.model('ConfigRule', configRuleSchema));
+
+const graphSyncOutboxSchema = new Schema(
+  {
+    eventId: { type: String, required: true, unique: true },
+    entityType: {
+      type: String,
+      required: true,
+      enum: ['full', 'order', 'vendor', 'material', 'product', 'exporter', 'vehicle', 'payment', 'task', 'budget'],
+    },
+    entityId: { type: String, required: true },
+    operation: { type: String, enum: ['upsert', 'delete', 'rebuild'], default: 'upsert' },
+    status: { type: String, enum: ['pending', 'processing', 'failed', 'done'], default: 'pending', index: true },
+    attempts: { type: Number, default: 0 },
+    lastError: { type: String, default: '' },
+    nextRetryAt: { type: Date, default: Date.now },
+  },
+  { timestamps: true }
+);
+
+export const GraphSyncOutbox = createHybridModel('GraphSyncOutbox', mongoose.model('GraphSyncOutbox', graphSyncOutboxSchema));

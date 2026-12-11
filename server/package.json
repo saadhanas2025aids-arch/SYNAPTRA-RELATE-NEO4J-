@@ -7,10 +7,12 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
-    "seed": "node src/seed/seedRunner.js"
+    "seed": "node src/seed/seedRunner.js",
+    "test": "node --test tests/relateGraphService.test.js tests/graphSyncAndAgents.test.js"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@relate/relate": "^1.6.0",
     "@vercel/blob": "^2.9.0",
     "axios": "^1.21.1",
     "bcryptjs": "^3.0.3",

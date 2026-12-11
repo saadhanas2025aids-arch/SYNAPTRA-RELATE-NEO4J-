@@ -31,6 +31,24 @@ import { buildGraphSnapshot, handleApprovalDecision, replanOrder, runOrderPipeli
 import { callGeminiAgent, isLlmActive, runNaturalLanguageAssistant } from '../services/geminiService.js';
 import { computeIndianRouteOptions } from '../services/routeMapService.js';
 import * as quant from '../services/quantClient.js';
+import {
+  clampLimit,
+  getDecisionLineageContext,
+  getGraphOverview,
+  getMaterialDependencyContext,
+  getOrderGraphContext,
+  getRelateHealth,
+  getRippleImpactFromGraph,
+  getVehicleCommitmentContext,
+  getVendorDependencyContext,
+  getWorkflowDependencyContext,
+  isRelateInitialized,
+} from '../services/relateGraphService.js';
+import {
+  getGraphSyncStatus,
+  rebuildGraphFromMongo,
+  syncGraphEntity,
+} from '../services/graphSyncService.js';
 import { resetAndSeedDatabase } from '../seed/seedData.js';
 
 const router = express.Router();
@@ -218,6 +236,7 @@ router.post('/exporters', requireAuth, requirePermission('exporters:write'), asy
   const d = parsed.data;
   const exporterId = `EXP-${d.companyName.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)}-${Math.floor(10 + Math.random() * 89)}`;
   const exp = await Exporter.create({ exporterId, ...d });
+  if (isRelateInitialized()) await syncGraphEntity('exporter', exp.exporterId);
   await recordAgentLog({
     agent: 'Operations',
     action: 'EXPORTER_CREATED_BY_USER',
@@ -417,6 +436,7 @@ router.post('/products', requireAuth, requirePermission('inventory:write'), asyn
     category: category || 'Custom',
   });
   await BOM.insertMany(bom.map((b) => ({ productId, materialId: b.materialId, quantityPerUnit: Number(b.quantityPerUnit) || 1 })));
+  if (isRelateInitialized()) await syncGraphEntity('product', product.productId);
   res.status(201).json(product);
 });
 
@@ -453,6 +473,7 @@ router.post('/materials', requireAuth, requirePermission('inventory:write'), asy
     standardCost: Number(standardCost) || 50,
   });
   await Inventory.create({ materialId, onHand: Number(onHand) || 0, reserved: 0, location: location || 'WH-A1' });
+  if (isRelateInitialized()) await syncGraphEntity('material', materialId);
   await recordAgentLog({
     agent: 'Inventory',
     action: 'MATERIAL_ADDED_BY_USER',
@@ -471,6 +492,7 @@ router.patch('/inventory/:materialId', requireAuth, requirePermission('inventory
   if (reorderPoint !== undefined && Number(reorderPoint) >= 0) {
     await Material.updateOne({ materialId: req.params.materialId }, { reorderPoint: Number(reorderPoint) });
   }
+  if (isRelateInitialized()) await syncGraphEntity('material', req.params.materialId);
   res.json({ updated: true });
 });
 
@@ -559,6 +581,10 @@ router.post('/vendors', requireAuth, requirePermission('vendors:write'), async (
     outputSummary: `Reliability ${Math.round(d.reliability * 100)}%, ${d.location} (${d.distanceKm} km)`,
     status: 'info',
   });
+  if (isRelateInitialized()) {
+    if (targetMatId) await syncGraphEntity('material', targetMatId);
+    await syncGraphEntity('vendor', vendorId);
+  }
   res.status(201).json(vendor);
 });
 
@@ -616,6 +642,7 @@ router.post('/quotations', requireAuth, requirePermission('quotes:write'), async
     outputSummary: `₹${d.unitPrice}/unit, MOQ ${d.moq}, Lead ${d.leadTimeDays}d, Cap ${d.capacity}`,
     status: 'info',
   });
+  if (isRelateInitialized()) await syncGraphEntity('vendor', targetVendorId);
   res.status(201).json(quote);
 });
 
@@ -647,6 +674,7 @@ router.post('/vehicles', requireAuth, requirePermission('vehicles:write'), async
     outputSummary: `Hub: ${vehicle.baseLocation}, Cap: ${vehicle.capacityUnits}, ₹${vehicle.costPerKm}/km`,
     status: 'info',
   });
+  if (isRelateInitialized()) await syncGraphEntity('vehicle', vehicle.vehicleId);
   res.status(201).json(vehicle);
 });
 
@@ -709,6 +737,7 @@ router.post('/payments', requireAuth, requirePermission('finance:write'), async 
     status: 'pending',
     department: department || 'Procurement',
   });
+  if (isRelateInitialized()) await syncGraphEntity('payment', payment.paymentId);
   res.status(201).json(payment);
 });
 
@@ -726,6 +755,7 @@ router.patch('/tasks/:taskId', requireAuth, requirePermission('ops:write'), asyn
     { new: true }
   );
   if (!task) return res.status(404).json({ error: 'Task not found' });
+  if (isRelateInitialized()) await syncGraphEntity('task', task.taskId);
   res.json(task);
 });
 
@@ -770,12 +800,101 @@ router.get('/passports/:orderId', requireAuth, requirePermission('passports:read
 });
 
 // ---------------- KNOWLEDGE GRAPH & RIPPLE IMPACT ----------------
+router.get('/graph/health', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  const [health, outbox] = await Promise.all([getRelateHealth(), getGraphSyncStatus()]);
+  res.status(health.status === 'ok' ? 200 : 503).json({ ...health, outbox });
+});
+
+const entityIdParamSchema = z.string().trim().min(1).max(80).regex(/^[A-Za-z0-9_.:-]+$/, 'Invalid entity identifier');
+
+router.get('/graph/overview', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const [overview, outbox] = await Promise.all([getGraphOverview(), getGraphSyncStatus()]);
+  res.json({ ...overview, outbox });
+});
+
+router.get('/graph/orders/:orderId', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.orderId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid orderId' });
+  const ctx = await getOrderGraphContext(parsed.data);
+  if (!ctx) return res.status(404).json({ error: `Order ${parsed.data} not found in graph.` });
+  res.json(ctx);
+});
+
+router.get('/graph/orders/:orderId/lineage', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.orderId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid orderId' });
+  const limit = clampLimit(req.query.limit, 25, 100);
+  const lineage = await getDecisionLineageContext(parsed.data, limit);
+  res.json(lineage);
+});
+
+router.get('/graph/vendors/:vendorId', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.vendorId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid vendorId' });
+  const limit = clampLimit(req.query.limit, 25, 100);
+  const ctx = await getVendorDependencyContext(parsed.data, limit);
+  if (!ctx) return res.status(404).json({ error: `Vendor ${parsed.data} not found in graph.` });
+  res.json(ctx);
+});
+
+router.get('/graph/materials/:materialId', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.materialId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid materialId' });
+  const limit = clampLimit(req.query.limit, 25, 100);
+  const ctx = await getMaterialDependencyContext(parsed.data, '', limit);
+  if (!ctx) return res.status(404).json({ error: `Material ${parsed.data} not found in graph.` });
+  res.json(ctx);
+});
+
+router.get('/graph/vehicles/:vehicleId', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.vehicleId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid vehicleId' });
+  const limit = clampLimit(req.query.limit, 25, 100);
+  const ctx = await getVehicleCommitmentContext(parsed.data, limit);
+  if (!ctx) return res.status(404).json({ error: `Vehicle ${parsed.data} not found in graph.` });
+  res.json(ctx);
+});
+
+router.get('/graph/workflows/:orderId', requireAuth, requirePermission('graph:read'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const parsed = entityIdParamSchema.safeParse(req.params.orderId);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid orderId' });
+  const limit = clampLimit(req.query.limit, 50, 100);
+  const ctx = await getWorkflowDependencyContext(parsed.data, limit);
+  res.json(ctx);
+});
+
 router.get('/graph', requireAuth, requirePermission('graph:read'), async (req, res) => {
-  const triggerType = req.query.triggerType || 'order';
-  const triggerId = req.query.triggerId || 'ORD-2026-001';
-  const delayDays = Number(req.query.delayDays || 0);
-  const snapshot = await buildGraphSnapshot();
-  const ripple = await quant.analyzeRipple({ triggerType, triggerId, delayDays, snapshot });
+  const graphQuerySchema = z.object({
+    triggerType: z.enum(['order', 'vendor', 'material', 'vehicle', 'task']).default('order'),
+    triggerId: z.string().trim().min(1).max(80).default('ORD-2026-001'),
+    delayDays: z.coerce.number().min(0).max(60).default(0),
+    limit: z.coerce.number().int().min(1).max(100).default(40),
+  });
+  const parsedGraph = graphQuerySchema.safeParse(req.query);
+  if (!parsedGraph.success) {
+    return res.status(400).json({ error: parsedGraph.error.issues.map((i) => i.message).join('; ') });
+  }
+  const { triggerType, triggerId, delayDays, limit } = parsedGraph.data;
+  let ripple = isRelateInitialized()
+    ? await getRippleImpactFromGraph({ triggerType, triggerId, delayDays, limit }).catch(() => null)
+    : null;
+  if (!ripple || !ripple.nodes?.length) {
+  
+    const snapshot = await buildGraphSnapshot();
+    const fallback = await quant.analyzeRipple({ triggerType, triggerId, delayDays, snapshot });
+    ripple = { source: 'quant-networkx-fallback', ...fallback };
+  }
+
+
+
+
 
   let narration = '';
   if (ripple.impacts?.length) {
@@ -880,11 +999,26 @@ router.post('/chat', requireAuth, requirePermission('chat:use'), async (req, res
       };
     },
     get_impact_analysis: async ({ orderId = 'ORD-2026-001' }) => {
-      const snapshot = await buildGraphSnapshot();
-      const ripple = await quant.analyzeRipple({ triggerType: 'order', triggerId: orderId, delayDays: 0, snapshot });
+      let ripple = isRelateInitialized()
+        ? await getRippleImpactFromGraph({ triggerType: 'order', triggerId: orderId, delayDays: 0, limit: 25 }).catch(() => null)
+        : null;
+      if (!ripple || !ripple.nodes?.length) {
+      
+
+
+
+        ripple = await quant.analyzeRipple({ triggerType: 'order', triggerId: orderId, delayDays: 0, snapshot });
+      }
+      const lineage = isRelateInitialized() ? await getDecisionLineageContext(orderId, 10).catch(() => null) : null;
+
       return {
         origin: ripple.origin,
+        source: ripple.source || 'quant',
+
         impacts: ripple.impacts?.slice(0, 6),
+        decisionLineage: lineage ? { excludedVendors: lineage.excludedVendors, approvals: lineage.approvals } : null,
+
+
         summary: `${ripple.impacts?.length || 0} enterprise nodes connected to ${ripple.origin}; top impact: ${ripple.impacts?.[0]?.label || 'None'} (severity ${ripple.impacts?.[0]?.severityScore || 0}).`,
       };
     },
@@ -909,16 +1043,30 @@ router.post('/chat', requireAuth, requirePermission('chat:use'), async (req, res
 // ---------------- ADMIN & DEMO CHAOS CONTROLS ----------------
 router.post('/admin/reset', requireAuth, requirePermission('admin:reset'), async (req, res) => {
   const stats = await resetAndSeedDatabase();
+  const graphStats = isRelateInitialized() ? await rebuildGraphFromMongo() : null;
   const [deliveries, vendors] = await Promise.all([DeliveryHistory.find({}).lean(), Vendor.find({}).lean()]);
   const trainMetrics = await quant.trainDelayModel(deliveries, vendors);
   await recordAgentLog({
     agent: 'System',
     action: 'DATABASE_RESET_AND_RESEED',
     inputSummary: `Triggered by ${req.user.name}`,
-    outputSummary: `Seeded ${stats.orders} orders, ${stats.vendors} vendors, ${stats.deliveryHistory} deliveries. RF AUC: ${trainMetrics?.auc || 'N/A'}.`,
+    outputSummary: `Seeded ${stats.orders} orders, ${stats.vendors} vendors, ${stats.deliveryHistory} deliveries. Graph nodes rebuilt: ${graphStats ? `${graphStats.orders} orders/${graphStats.vendors} vendors` : 'N/A'}. RF AUC: ${trainMetrics?.auc || 'N/A'}.`,
     status: 'info',
   });
-  res.json({ stats, trainMetrics });
+  res.json({ stats, graphStats, trainMetrics });
+});
+
+router.post('/admin/graph/rebuild', requireAuth, requirePermission('admin:reset'), async (req, res) => {
+  if (!isRelateInitialized()) return res.status(503).json({ error: 'Relate graph store is not initialized.' });
+  const graphStats = await rebuildGraphFromMongo();
+  await recordAgentLog({
+    agent: 'System',
+    action: 'GRAPH_REBUILT_FROM_MONGODB',
+    inputSummary: `Triggered by ${req.user.name}`,
+    outputSummary: `Rebuilt Relate graph: ${graphStats.orders} orders, ${graphStats.vendors} vendors, ${graphStats.materials} materials.`,
+    status: 'info',
+  });
+  res.json({ rebuilt: true, graphStats });
 });
 
 router.post('/admin/inject-delay', requireAuth, requirePermission('admin:chaos'), async (req, res) => {
@@ -932,14 +1080,22 @@ router.post('/admin/inject-delay', requireAuth, requirePermission('admin:chaos')
 
   await WorkflowTask.updateMany({ orderId: 'ORD-2026-001' }, { status: 'delayed', delayDays: Number(delayDays) });
   await Order.updateOne({ orderId: 'ORD-2026-001' }, { riskScore: 92 });
-
-  const snapshot = await buildGraphSnapshot();
-  const ripple = await quant.analyzeRipple({
-    triggerType: 'vendor',
-    triggerId: vendorId,
-    delayDays: Number(delayDays),
-    snapshot,
-  });
+  if (isRelateInitialized()) {
+    await Promise.all([syncGraphEntity('vendor', vendorId), syncGraphEntity('order', 'ORD-2026-001')]);
+  }
+  let ripple = isRelateInitialized()
+    ? await getRippleImpactFromGraph({ triggerType: 'vendor', triggerId: vendorId, delayDays: Number(delayDays), limit: 35 }).catch(() => null)
+    : null;
+  if (!ripple || !ripple.nodes?.length) {
+  
+    const snapshot = await buildGraphSnapshot();
+    ripple = await quant.analyzeRipple({
+      triggerType: 'vendor',
+      triggerId: vendorId,
+      delayDays: Number(delayDays),
+      snapshot,
+    });
+  }
 
   await recordAgentLog({
     orderId: 'ORD-2026-001',

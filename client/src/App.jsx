@@ -14,6 +14,7 @@ import InventoryOpsView from './components/InventoryOpsView.jsx';
 import FinanceView from './components/FinanceView.jsx';
 import AuditChaosView from './components/AuditChaosView.jsx';
 import QuickCreateBar from './components/QuickCreateBar.jsx';
+import RelateStatsBanner from './components/RelateStatsBanner.jsx';
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -209,6 +210,8 @@ export default function App() {
           onRefresh={loadAll}
         />
 
+        <RelateStatsBanner refreshKey={refreshKey} />
+
         {/* Editorial Hero Summary Banner (only on Overview) */}
         {activeTab === 'command' && (
           <section className="hero-bento" aria-label="Workspace Summary">
@@ -275,6 +278,8 @@ export default function App() {
               order={selectedOrder}
               approval={selectedApproval}
               vendors={vendorsData.vendors}
+              materials={inventoryMaterials}
+              vehicles={vehiclesData.vehicles}
               user={user}
               justReplanned={justReplannedOrderId === selectedOrder?.orderId && Boolean(selectedOrder?.passport?.previousPlan)}
               onReplanSuccess={(oid) => setJustReplannedOrderId(oid)}
@@ -285,6 +290,8 @@ export default function App() {
               theme="lemon-charcoal"
               orders={orders}
               vendors={vendorsData.vendors}
+              materials={inventoryMaterials}
+              vehicles={vehiclesData.vehicles}
               selectedOrderId={selectedOrder?.orderId}
               onSelectOrder={setSelectedOrderId}
               refreshKey={refreshKey}
@@ -323,6 +330,8 @@ export default function App() {
                         order={ord}
                         approval={app}
                         vendors={vendorsData.vendors}
+              materials={inventoryMaterials}
+              vehicles={vehiclesData.vehicles}
                         user={user}
                         justReplanned={justReplannedOrderId === app.orderId && Boolean(ord?.passport?.previousPlan)}
                         onReplanSuccess={(oid) => setJustReplannedOrderId(oid)}

@@ -23,6 +23,7 @@ import {
   DeliveryHistory,
   ConfigRule,
   Exporter,
+  GraphSyncOutbox,
 } from '../models/index.js';
 
 // Deterministic PRNG (Mulberry32) with seed=42 for reproducible synthetic history (MR-8, MR-11, DR-2)
@@ -65,6 +66,7 @@ export async function resetAndSeedDatabase() {
     DemandHistory.deleteMany({}),
     DeliveryHistory.deleteMany({}),
     ConfigRule.deleteMany({}),
+    GraphSyncOutbox.deleteMany({}),
   ]);
 
   const demoPasswordHash = await bcrypt.hash('rise2gether', 8);

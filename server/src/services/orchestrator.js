@@ -21,6 +21,38 @@ import {
 import { callGeminiAgent } from './geminiService.js';
 import * as quant from './quantClient.js';
 import { broadcastEvent, recordAgentLog, setAgentStatus } from '../utils/telemetry.js';
+import {
+  getDecisionLineageContext,
+  getFinancialExposureContext,
+  getMaterialDependencyContext,
+  getOrderGraphContext,
+  getRippleImpactFromGraph,
+  getVehicleCommitmentContext,
+  getVendorDependencyContext,
+  getWorkflowDependencyContext,
+  isRelateInitialized,
+} from './relateGraphService.js';
+import { syncGraphEntity } from './graphSyncService.js';
+
+async function safeGraphRead(fn, fallback = null) {
+  if (!isRelateInitialized()) return fallback;
+  try {
+    return await fn();
+  } catch (err) {
+    console.warn('[Relate] Graph context read fallback:', err?.message);
+    return fallback;
+  }
+}
+
+async function safeGraphSync(entityType, entityId, operation = 'upsert') {
+  if (!isRelateInitialized()) return { synced: false, skipped: true };
+  try {
+    return await syncGraphEntity(entityType, entityId, operation);
+  } catch (err) {
+    console.warn(`[Relate] Graph sync warning (${entityType}:${entityId}):`, err?.message);
+    return { synced: false, error: err?.message };
+  }
+}
 
 export async function buildGraphSnapshot() {
   const [vendors, materials, quotations, products, boms, orders, deliveries, tasks] = await Promise.all([
@@ -167,11 +199,35 @@ export async function runOrderPipeline(orderId, options = {}) {
     }
   }
 
-  const forecastRes = await quant.forecastDemand(order.productId, demandHist);
+  const [forecastRes, graphMaterialContention] = await Promise.all([
+    quant.forecastDemand(order.productId, demandHist),
+    safeGraphRead(async () => {
+      const contexts = await Promise.all(
+        boms.map((b) => getMaterialDependencyContext(b.materialId, orderId, 10))
+      );
+      return contexts
+        .filter(Boolean)
+        .map((ctx) => ({
+          materialId: ctx.material.materialId,
+          competingOrdersCount: ctx.competingOrders.length,
+          competingDemandQty: ctx.competingDemandQty,
+          availableAfterContention: ctx.availableAfterContention,
+          dependentProductsCount: ctx.dependentProducts.length,
+        }));
+    }, []),
+  ]);
+
   const invAgentOut = await callGeminiAgent({
     agentName: 'Inventory',
     roleDescription: 'Checks BOM requirements, detects stock shortages, and reviews 14-day demand forecast.',
-    trustedFacts: { orderId, quantity: order.quantity, shortages, reservations, forecast14d: forecastRes.total14d },
+    trustedFacts: {
+      orderId,
+      quantity: order.quantity,
+      shortages,
+      reservations,
+      forecast14d: forecastRes.total14d,
+      graphMaterialContention: graphMaterialContention.filter((c) => c.competingOrdersCount > 0),
+    },
     untrustedData: { customer: order.customer, notes: order.notes },
     fallbackFn: () => ({
       status: shortages.length ? 'warning' : 'success',
@@ -238,7 +294,7 @@ export async function runOrderPipeline(orderId, options = {}) {
         factors: reservations.map((r) => ({ label: r.materialName, value: `${r.reserveQty} reserved` })),
         constraintsApplied: ['All BOM quantities <= available stock'],
         rulesTriggered: ['LOW_RISK_AUTONOMOUS_EXECUTION'],
-        toolSources: ['Inventory.BOM_Check', 'Quant.HoltWinters_Forecast'],
+        toolSources: ['Inventory.BOM_Check', 'Quant.HoltWinters_Forecast', 'Relate.MaterialContention'],
         totalValue: 0,
         ...(effectivePrevPlan ? { previousPlan: effectivePrevPlan } : {}),
         replanHistory: nextHistory,
@@ -257,6 +313,10 @@ export async function runOrderPipeline(orderId, options = {}) {
       status: 'success',
       durationMs: 22,
     });
+    await Promise.all([
+      ...reservations.map((r) => safeGraphSync('material', r.materialId)),
+      safeGraphSync('order', orderId),
+    ]);
     setAgentStatus('Orchestrator', 'idle', 'Standing by', invAgentOut.mode);
     broadcastEvent('order_updated', { orderId, status: order.status });
     return { order, passport, autoCompleted: true, previousPlan: effectivePrevPlan };
@@ -270,6 +330,23 @@ export async function runOrderPipeline(orderId, options = {}) {
 
   const excludedSet = new Set(order.excludedVendorIds || []);
   const rawQuotes = quotations.filter((q) => q.materialId === primaryShortage.materialId && !excludedSet.has(q.vendorId));
+
+  const [graphOrderCtx, graphMatCtx, graphVendorContexts] = await Promise.all([
+    safeGraphRead(() => getOrderGraphContext(orderId), null),
+    safeGraphRead(() => getMaterialDependencyContext(primaryShortage.materialId, orderId, 10), null),
+    safeGraphRead(async () => {
+      const list = await Promise.all(
+        [...new Set(rawQuotes.map((q) => q.vendorId))].slice(0, 10).map((vid) => getVendorDependencyContext(vid, 10))
+      );
+      return list.filter(Boolean).map((v) => ({
+        vendorId: v.vendor.vendorId,
+        vendorName: v.vendor.name,
+        activeOrderCount: v.activeOrderAllocations.length,
+        rejectionCount: v.exclusionAndRejectionHistory.length,
+        flaggedPaymentsCount: v.flaggedPaymentsCount,
+      }));
+    }, []),
+  ]);
 
   const candidates = await Promise.all(
     rawQuotes.map(async (q) => {
@@ -342,7 +419,7 @@ export async function runOrderPipeline(orderId, options = {}) {
         ],
         constraintsApplied: scoreRes.excluded.map((e) => `${e.vendorName}: ${e.reason}`),
         rulesTriggered: ['INFEASIBLE_CONSTRAINT_ESCALATION'],
-        toolSources: ['Quant.TOPSIS_Score', 'Quant.PuLP_Optimizer'],
+        toolSources: ['Quant.TOPSIS_Score', 'Quant.PuLP_Optimizer', 'Relate.GraphContext'],
         totalValue: 0,
         ...(effectivePrevPlan ? { previousPlan: effectivePrevPlan } : {}),
         replanHistory: previousPlan
@@ -390,12 +467,12 @@ export async function runOrderPipeline(orderId, options = {}) {
     });
     setAgentStatus('Procurement', 'error', 'Infeasible constraint escalated');
     setAgentStatus('Orchestrator', 'warning', 'Awaiting human intervention');
+    await safeGraphSync('order', orderId);
     broadcastEvent('order_updated', { orderId, status: order.status });
     return { order, passport, feasible: false, blockingConstraint: optRes.blockingConstraint, previousPlan: effectivePrevPlan };
   }
 
   const primaryAlloc = optRes.allocations[0];
-  const topScored = scoreRes.ranked[0];
   const runnerUp = scoreRes.ranked[1];
   const tradeoffText = runnerUp
     ? `${primaryAlloc.vendorName} (₹${primaryAlloc.unitPrice}/u, ${primaryAlloc.leadTimeDays}d) vs ${runnerUp.vendorName} (₹${runnerUp.unitPrice}/u, ${runnerUp.leadTimeDays}d).`
@@ -411,6 +488,11 @@ export async function runOrderPipeline(orderId, options = {}) {
       rankedTop3: scoreRes.ranked.slice(0, 3),
       excluded: scoreRes.excluded,
       tradeoffText,
+      graphContext: {
+        excludedVendors: graphOrderCtx?.excludedVendors || [],
+        vendorConcentrationAndHistory: graphVendorContexts,
+        alternativeGraphSuppliers: (graphMatCtx?.suppliers || []).filter((s) => s.activelySupplies).slice(0, 5),
+      },
     },
     untrustedData: { vendorNames: scoreRes.ranked.map((r) => r.vendorName) },
     fallbackFn: () => ({
@@ -462,8 +544,11 @@ export async function runOrderPipeline(orderId, options = {}) {
     ]);
   }
 
+  // Sync draft recommendation & workflow tasks into Relate before parallel reads
+  await safeGraphSync('order', orderId);
+
   const primaryVendor = vendorMap[primaryAlloc.vendorId] || { distanceKm: 180 };
-  const [transportPlan, anomalyReport, graphSnapshot] = await Promise.all([
+  const [transportPlan, anomalyReport, graphVehicles, graphFinanceExposure, graphWorkflowDeps, relateRipple] = await Promise.all([
     quant.optimizeTransport({
       requiredUnits: primaryShortage.shortageQty,
       distanceKm: primaryVendor.distanceKm || 180,
@@ -476,21 +561,38 @@ export async function runOrderPipeline(orderId, options = {}) {
       quotations: quotations.filter((q) => q.materialId === primaryShortage.materialId),
       quoteOutlierMultiplier: cfg.quoteOutlierMultiplier || 1.45,
     }),
-    buildGraphSnapshot(),
+    safeGraphRead(() => getVehicleCommitmentContext(null, 15), []),
+    safeGraphRead(() => getFinancialExposureContext([primaryAlloc.vendorId], 15), null),
+    safeGraphRead(() => getWorkflowDependencyContext(orderId, 25), null),
+    safeGraphRead(
+      () => getRippleImpactFromGraph({ triggerType: 'order', triggerId: orderId, delayDays: primaryVendor.injectedDelayDays || 0, limit: 35 }),
+      null
+    ),
   ]);
 
-  const rippleRes = await quant.analyzeRipple({
-    triggerType: 'order',
-    triggerId: orderId,
-    delayDays: primaryVendor.injectedDelayDays || 0,
-    snapshot: graphSnapshot,
-  });
+  let rippleRes = relateRipple;
+  if (!rippleRes || !rippleRes.nodes?.length) {
+    const graphSnapshot = await buildGraphSnapshot();
+    rippleRes = await quant.analyzeRipple({
+      triggerType: 'order',
+      triggerId: orderId,
+      delayDays: primaryVendor.injectedDelayDays || 0,
+      snapshot: graphSnapshot,
+    });
+  }
 
   const [transAgentOut, finAgentOut, opsAgentOut] = await Promise.all([
     callGeminiAgent({
       agentName: 'Transport',
       roleDescription: 'Assigns vehicle and checks delivery timeline against order due date.',
-      trustedFacts: { transportPlan, dueInDays },
+      trustedFacts: {
+        transportPlan,
+        dueInDays,
+        exporter: graphOrderCtx?.exporter || null,
+        activeVehicleCommitments: (graphVehicles || [])
+          .filter((v) => v.activeCommitmentCount > 0)
+          .map((v) => ({ vehicleId: v.vehicle.vehicleId, activeCount: v.activeCommitmentCount, hasConflict: v.hasActiveConflict })),
+      },
       fallbackFn: () => ({
         status: transportPlan.missesDueDate || !transportPlan.feasible ? 'warning' : 'success',
         findings: transportPlan.feasible
@@ -509,6 +611,7 @@ export async function runOrderPipeline(orderId, options = {}) {
         threshold: cfg.approvalValueThreshold,
         quoteFlags: anomalyReport.quoteFlags,
         vendorPaymentFlags: anomalyReport.paymentFlags.filter((p) => p.vendorId === primaryAlloc.vendorId),
+        graphVendorExposure: graphFinanceExposure?.vendorSpendExposure || [],
       },
       fallbackFn: () => {
         const flags = [
@@ -528,6 +631,8 @@ export async function runOrderPipeline(orderId, options = {}) {
       roleDescription: 'Evaluates production task dependencies and cross-department graph ripple impact.',
       trustedFacts: {
         taskCount: orderTasks.length,
+        delayedOrBlockedTasks: graphWorkflowDeps?.delayedOrBlockedCount ?? 0,
+        workflowDeps: (graphWorkflowDeps?.tasks || []).map((t) => ({ taskId: t.taskId, status: t.status, department: t.department, dependsOn: t.dependsOn })),
         topImpacts: (rippleRes.impacts || []).slice(0, 4),
       },
       fallbackFn: () => ({
@@ -632,6 +737,8 @@ export async function runOrderPipeline(orderId, options = {}) {
     )
   );
 
+  const decisionLineage = await safeGraphRead(() => getDecisionLineageContext(orderId, 10), null);
+
   const orchOut = await callGeminiAgent({
     agentName: 'Orchestrator',
     roleDescription: 'Consolidates specialist agent findings into a clear executive Decision Passport rationale.',
@@ -642,6 +749,12 @@ export async function runOrderPipeline(orderId, options = {}) {
       rulesTriggered,
       financeFlags: allFinanceFlags,
       tradeoffText,
+      priorLineage: decisionLineage
+        ? {
+            excludedVendors: decisionLineage.excludedVendors?.map((v) => v.vendorId) || [],
+            priorApprovalsCount: decisionLineage.approvals?.length || 0,
+          }
+        : null,
     },
     fallbackFn: () => ({
       status: needsApproval ? 'warning' : 'success',
@@ -692,7 +805,7 @@ export async function runOrderPipeline(orderId, options = {}) {
       whatIfScenarios: simRes.scenarios || [],
       mlDrivers: candidates.find((c) => c.vendorId === primaryAlloc.vendorId)?.delayDrivers || [],
       rulesTriggered,
-      toolSources: ['Inventory.BOM_Check', 'Quant.TOPSIS_Score', 'Quant.RF_Delay', 'Quant.PuLP_MILP', 'Quant.NetworkX_Ripple', 'Quant.MonteCarlo_500'],
+      toolSources: ['Inventory.BOM_Check', 'Quant.TOPSIS_Score', 'Quant.RF_Delay', 'Quant.PuLP_MILP', 'Relate.Cypher_Graph', 'Quant.MonteCarlo_500'],
       financeFlags: allFinanceFlags,
       totalValue: optRes.totalCost,
       ...(effectivePrevPlan ? { previousPlan: effectivePrevPlan } : {}),
@@ -744,6 +857,8 @@ export async function runOrderPipeline(orderId, options = {}) {
   order.agentStates = { Inventory: invAgentOut, Procurement: procAgentOut, Transport: transAgentOut, Finance: finAgentOut, Operations: opsAgentOut, Orchestrator: orchOut };
   await order.save();
   await saveCheckpoint(orderId, order.status, { recId: rec.recId, selectedVendorId: primaryAlloc.vendorId, excludedVendorIds: order.excludedVendorIds }, 'Consolidated decision passport');
+
+  await safeGraphSync('order', orderId);
 
   await recordAgentLog({
     orderId,
@@ -864,6 +979,8 @@ export async function handleApprovalDecision(approvalId, { action, vendorId, qua
       }
     }
 
+    await safeGraphSync('order', order.orderId);
+
     await recordAgentLog({
       orderId: order.orderId,
       agent: 'HumanApproval',
@@ -901,6 +1018,8 @@ export async function handleApprovalDecision(approvalId, { action, vendorId, qua
     await Budget.updateOne({ department: 'Procurement' }, { $inc: { committed: newCost } });
     order.status = 'executing';
     await order.save();
+
+    await safeGraphSync('order', order.orderId);
 
     await recordAgentLog({
       orderId: order.orderId,
@@ -947,6 +1066,8 @@ export async function handleApprovalDecision(approvalId, { action, vendorId, qua
       await cfg.save();
     }
   }
+
+  await safeGraphSync('order', order.orderId);
 
   await recordAgentLog({
     orderId: order.orderId,

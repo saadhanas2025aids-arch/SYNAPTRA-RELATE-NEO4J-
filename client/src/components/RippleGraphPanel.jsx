@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
-import { Box, GitBranch, Pause, Play, RefreshCw, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
-import { apiFetch } from '../api.js';
+import { AlertTriangle, Box, GitBranch, Layers, Pause, Play, RefreshCw, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { apiFetch, formatINR } from '../api.js';
 
 const TYPE_META = {
   order: { label: 'Order', color: '#fff21a', accent: '#171717' },
@@ -11,6 +11,12 @@ const TYPE_META = {
   department: { label: 'Dept', color: '#171717', accent: '#a66bff' },
   vehicle: { label: 'Vehicle', color: '#a66bff', accent: '#fff21a' },
   task: { label: 'Task', color: '#7c3aed', accent: '#ffffff' },
+  exporter: { label: 'Exporter', color: '#f4f1fb', accent: '#171717' },
+  recommendation: { label: 'Rec', color: '#a66bff', accent: '#ffffff' },
+  delivery: { label: 'Delivery', color: '#171717', accent: '#fff21a' },
+  passport: { label: 'Passport', color: '#fff21a', accent: '#171717' },
+  approval: { label: 'Approval', color: '#7c3aed', accent: '#ffffff' },
+  payment: { label: 'Payment', color: '#d92652', accent: '#ffffff' },
 };
 
 // Draws distinct 3D shaded geometries for each enterprise node type
@@ -19,7 +25,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
   const r = (node.isOrigin ? 19 : node.type === 'department' ? 14 : 11.5) * scale;
   const band = impact?.severityBand;
 
-  // Ground shadow / severity halo
   if (node.isOrigin || band === 'CRITICAL' || isSelected || isHovered) {
     const pulse = 1 + Math.sin(timeSec * 4) * 0.14;
     ctx.save();
@@ -38,14 +43,12 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
   ctx.translate(sx, sy);
 
   if (node.isOrigin || node.type === 'order') {
-    // 3D Diamond/Octahedron Core + Orbital Ring
     ctx.strokeStyle = '#a66bff';
     ctx.lineWidth = Math.max(1.5, 2 * scale);
     ctx.beginPath();
     ctx.ellipse(0, 0, r * 1.45, r * 0.55, -0.35, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Left sunlit facet
     ctx.fillStyle = '#fff21a';
     ctx.strokeStyle = '#171717';
     ctx.lineWidth = Math.max(1.2, 1.8 * scale);
@@ -58,7 +61,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
 
-    // Right shaded facet
     ctx.fillStyle = '#e5d400';
     ctx.beginPath();
     ctx.moveTo(0, -r * 1.25);
@@ -68,7 +70,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
   } else if (node.type === 'supplier' || node.type === 'material') {
-    // 3D Isometric Cube / Tower
     const w = r * 0.92;
     const h = node.type === 'supplier' ? r * 1.15 : r * 0.85;
     const topCol = node.type === 'supplier' ? '#ff6b8b' : '#fff666';
@@ -78,7 +79,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.strokeStyle = '#171717';
     ctx.lineWidth = Math.max(1, 1.4 * scale);
 
-    // Top face
     ctx.fillStyle = topCol;
     ctx.beginPath();
     ctx.moveTo(0, -h);
@@ -89,7 +89,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
 
-    // Left face
     ctx.fillStyle = leftCol;
     ctx.beginPath();
     ctx.moveTo(-w, -h * 0.45);
@@ -100,7 +99,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
 
-    // Right face
     ctx.fillStyle = rightCol;
     ctx.beginPath();
     ctx.moveTo(w, -h * 0.45);
@@ -111,7 +109,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
   } else if (node.type === 'department') {
-    // 3D Charcoal & Lavender Hub Pillar
     const pw = r * 0.95;
     const ph = r * 1.05;
     ctx.fillStyle = '#171717';
@@ -122,7 +119,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.fill();
     ctx.stroke();
 
-    // Glowing cap
     ctx.fillStyle = '#a66bff';
     ctx.beginPath();
     ctx.ellipse(0, -ph * 0.45, pw, ph * 0.34, 0, 0, Math.PI * 2);
@@ -130,7 +126,6 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
     ctx.strokeStyle = '#171717';
     ctx.stroke();
   } else {
-    // 3D Specular Sphere (Vehicle / Product / Task)
     const baseCol = node.type === 'vehicle' ? '#a66bff' : node.type === 'product' ? '#8b5cf6' : '#f4f1fb';
     const grad = ctx.createRadialGradient(-r * 0.32, -r * 0.32, r * 0.12, 0, 0, r);
     grad.addColorStop(0, '#ffffff');
@@ -156,7 +151,28 @@ function draw3DNodeModel(ctx, proj, isSelected, isHovered, timeSec) {
   ctx.restore();
 }
 
-export default function RippleGraphPanel({ authReady, theme, orders = [], vendors = [], selectedOrderId, onSelectOrder, refreshKey }) {
+function getContextEndpointForNode(node) {
+  if (!node) return null;
+  const id = node.entityId || String(node.id || '').split(':').slice(1).join(':');
+  if (!id) return null;
+  if (node.type === 'order') return `/graph/orders/${encodeURIComponent(id)}`;
+  if (node.type === 'supplier') return `/graph/vendors/${encodeURIComponent(id)}`;
+  if (node.type === 'material') return `/graph/materials/${encodeURIComponent(id)}`;
+  if (node.type === 'vehicle') return `/graph/vehicles/${encodeURIComponent(id)}`;
+  return null;
+}
+
+export default function RippleGraphPanel({
+  authReady,
+  theme,
+  orders = [],
+  vendors = [],
+  materials = [],
+  vehicles = [],
+  selectedOrderId,
+  onSelectOrder,
+  refreshKey,
+}) {
   const cyContainerRef = useRef(null);
   const cyInstanceRef = useRef(null);
   const canvas3dRef = useRef(null);
@@ -165,11 +181,14 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
   const [triggerId, setTriggerId] = useState(selectedOrderId || 'ORD-2026-001');
   const [graphData, setGraphData] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [viewMode, setViewMode] = useState('3d'); // '3d' | '2d'
+  const [error, setError] = useState('');
+  const [viewMode, setViewMode] = useState('3d');
   const [autoRotate, setAutoRotate] = useState(true);
   const [zoomFactor, setZoomFactor] = useState(1);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [hoveredNodeId, setHoveredNodeId] = useState(null);
+  const [entityContext, setEntityContext] = useState(null);
+  const [contextLoading, setContextLoading] = useState(false);
 
   const camRef = useRef({ yaw: 0.45, pitch: 0.38, dragging: false, lastX: 0, lastY: 0 });
   const projectedRef = useRef([]);
@@ -183,13 +202,17 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
   async function loadGraph(tType = triggerType, tId = triggerId) {
     if (!authReady || !tId) return;
     setLoading(true);
+    setError('');
     try {
-      const data = await apiFetch(`/graph?triggerType=${encodeURIComponent(tType)}&triggerId=${encodeURIComponent(tId)}&delayDays=0`);
+      const data = await apiFetch(
+        `/graph?triggerType=${encodeURIComponent(tType)}&triggerId=${encodeURIComponent(tId)}&delayDays=0`
+      );
       setGraphData(data);
       const origin = data?.nodes?.find((n) => n.isOrigin);
       setSelectedNodeId(origin?.id || data?.nodes?.[0]?.id || null);
     } catch (err) {
-      console.error(err);
+      setError(err.message || 'Failed to load graph intelligence.');
+      setGraphData(null);
     } finally {
       setLoading(false);
     }
@@ -201,13 +224,65 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
     }
   }, [authReady, triggerType, triggerId, refreshKey]);
 
+  const selectedNode = useMemo(
+    () => graphData?.nodes?.find((n) => n.id === selectedNodeId) || null,
+    [graphData, selectedNodeId]
+  );
+
+  // Fetch detailed Relate entity context + decision lineage when inspecting a node
+  useEffect(() => {
+    const endpoint = getContextEndpointForNode(selectedNode);
+    if (!authReady || !endpoint) {
+      setEntityContext(null);
+      return;
+    }
+    let cancelled = false;
+    setContextLoading(true);
+    apiFetch(endpoint)
+      .then((ctx) => {
+        if (!cancelled) setEntityContext({ type: selectedNode.type, data: ctx });
+      })
+      .catch(() => {
+        if (!cancelled) setEntityContext(null);
+      })
+      .finally(() => {
+        if (!cancelled) setContextLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, selectedNode?.id]);
+
   const impactMap = useMemo(() => {
     const m = new Map();
     for (const imp of graphData?.impacts || []) m.set(imp.nodeId, imp);
     return m;
   }, [graphData]);
 
-  // Compute deterministic 3D coordinates per node grouped by hop ring & entity tier
+  const nodeById = useMemo(() => {
+    const m = new Map();
+    for (const n of graphData?.nodes || []) m.set(n.id, n);
+    return m;
+  }, [graphData]);
+
+  const connectedEdges = useMemo(() => {
+    if (!selectedNodeId || !graphData?.edges) return [];
+    return graphData.edges
+      .filter((e) => e.source === selectedNodeId || e.target === selectedNodeId)
+      .slice(0, 10)
+      .map((e) => {
+        const isOut = e.source === selectedNodeId;
+        const other = nodeById.get(isOut ? e.target : e.source);
+        return {
+          relation: e.relation || 'LINKED',
+          direction: isOut ? '→' : '←',
+          otherId: other?.id || (isOut ? e.target : e.source),
+          otherLabel: other?.label || (isOut ? e.target : e.source),
+          otherType: other?.type || 'entity',
+        };
+      });
+  }, [selectedNodeId, graphData, nodeById]);
+
   const nodes3D = useMemo(() => {
     const nodes = graphData?.nodes || [];
     const byHop = new Map();
@@ -216,7 +291,21 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
       if (!byHop.has(h)) byHop.set(h, []);
       byHop.get(h).push(n);
     }
-    const tierY = { department: -88, supplier: -32, material: 26, product: -14, vehicle: 66, task: 82, order: 0 };
+    const tierY = {
+      department: -88,
+      supplier: -32,
+      material: 26,
+      product: -14,
+      vehicle: 66,
+      task: 82,
+      order: 0,
+      passport: -55,
+      approval: -72,
+      recommendation: 42,
+      delivery: 54,
+      payment: 74,
+      exporter: -42,
+    };
     const out = new Map();
     for (const [hop, list] of byHop.entries()) {
       list.forEach((n, idx) => {
@@ -238,9 +327,9 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
     return out;
   }, [graphData]);
 
-  // Interactive 3D WebGL-style Shaded Node Network Renderer
+  // 3D Interactive Canvas Renderer
   useEffect(() => {
-    if (viewMode !== '3d' || !canvas3dRef.current || !graphData) return;
+    if (viewMode !== '3d' || !canvas3dRef.current || !graphData || !graphData.nodes?.length) return;
     const canvas = canvas3dRef.current;
     const ctx = canvas.getContext('2d');
     const W = 580;
@@ -259,22 +348,15 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
       const cp = Math.cos(pitch);
       const sp = Math.sin(pitch);
 
-      // Rotate around Y (yaw)
       const rx = pt.x * cy - pt.z * sy;
       const rz = pt.x * sy + pt.z * cy;
-      // Rotate around X (pitch)
       const ry = pt.y * cp - rz * sp;
       const rz2 = pt.y * sp + rz * cp;
 
       const fov = 560 * zoom;
       const camDist = 560;
       const scale = fov / Math.max(120, camDist + rz2);
-      return {
-        sx: W / 2 + rx * scale,
-        sy: H / 2 + ry * scale,
-        depth: rz2,
-        scale,
-      };
+      return { sx: W / 2 + rx * scale, sy: H / 2 + ry * scale, depth: rz2, scale };
     }
 
     function render(now) {
@@ -284,7 +366,6 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
       }
       const { yaw, pitch } = camRef.current;
 
-      // Rich Charcoal Studio Stage Gradient
       const bg = ctx.createRadialGradient(W / 2, H / 2, 20, W / 2, H / 2, W * 0.72);
       bg.addColorStop(0, '#231f33');
       bg.addColorStop(0.6, '#171717');
@@ -292,7 +373,6 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, W, H);
 
-      // 3D Floor Orbital Rings around Origin
       [128, 205, 255].forEach((rad, i) => {
         ctx.beginPath();
         for (let a = 0; a <= 48; a++) {
@@ -306,7 +386,6 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
         ctx.stroke();
       });
 
-      // Project all 3D nodes
       const projMap = new Map();
       const projList = [];
       for (const [id, entry] of nodes3D.entries()) {
@@ -317,7 +396,6 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
       }
       projectedRef.current = projList;
 
-      // Draw 3D Edges + Animated Cascade Energy Pulses
       (graphData.edges || []).forEach((edge, idx) => {
         const a = projMap.get(edge.source);
         const b = projMap.get(edge.target);
@@ -331,7 +409,6 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
         ctx.lineWidth = isHighlighted ? 2.2 : 1.15;
         ctx.stroke();
 
-        // Moving pulse dot along edge
         const t = (timeSec * 0.45 + idx * 0.17) % 1;
         const px = a.sx + (b.sx - a.sx) * t;
         const py = a.sy + (b.sy - a.sy) * t;
@@ -341,15 +418,18 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
         ctx.fill();
       });
 
-      // Painter's sort back-to-front by camera depth
       projList.sort((a, b) => b.depth - a.depth);
       for (const item of projList) {
         draw3DNodeModel(ctx, item, item.id === selectedNodeId, item.id === hoveredNodeId, timeSec);
       }
 
-      // Draw crisp pill labels for Origin, Department, Selected, Hovered, and front-most top nodes
       const labeled = projList.filter(
-        (p) => p.node.isOrigin || p.node.type === 'department' || p.id === selectedNodeId || p.id === hoveredNodeId || (p.impact && p.impact.severityScore >= 60)
+        (p) =>
+          p.node.isOrigin ||
+          p.node.type === 'department' ||
+          p.id === selectedNodeId ||
+          p.id === hoveredNodeId ||
+          (p.impact && p.impact.severityScore >= 60)
       );
       ctx.font = '700 10px "Inter", sans-serif';
       ctx.textAlign = 'center';
@@ -376,9 +456,9 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
     return () => cancelAnimationFrame(rafId);
   }, [viewMode, graphData, nodes3D, impactMap, autoRotate, zoomFactor, selectedNodeId, hoveredNodeId]);
 
-  // 2D Cytoscape Fallback Mode
+  // 2D Cytoscape Mode
   useEffect(() => {
-    if (viewMode !== '2d' || !cyContainerRef.current || !graphData) return;
+    if (viewMode !== '2d' || !cyContainerRef.current || !graphData || !graphData.nodes?.length) return;
 
     const elements = [
       ...(graphData.nodes || []).map((n) => ({
@@ -387,11 +467,11 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
           label: n.label.length > 18 ? n.label.slice(0, 16) + '…' : n.label,
           type: n.type,
           isOrigin: n.isOrigin ? 'yes' : 'no',
-          color: n.isOrigin ? '#fff21a' : n.type === 'supplier' ? '#d92652' : n.type === 'material' ? '#fff21a' : '#a66bff',
+          color: TYPE_META[n.type]?.color || '#a66bff',
         },
       })),
       ...(graphData.edges || []).map((e, idx) => ({
-        data: { id: `e-${idx}-${e.source}-${e.target}`, source: e.source, target: e.target },
+        data: { id: `e-${idx}-${e.source}-${e.target}`, source: e.source, target: e.target, relation: e.relation || '' },
       })),
     ];
 
@@ -431,6 +511,12 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
           selector: 'edge',
           style: {
             width: 1.8,
+            label: 'data(relation)',
+            'font-size': '8px',
+            color: '#5b21b6',
+            'text-background-color': '#ffffff',
+            'text-background-opacity': 0.85,
+            'text-background-padding': '2px',
             'line-color': '#8e88a3',
             'target-arrow-color': '#171717',
             'target-arrow-shape': 'triangle',
@@ -467,17 +553,20 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
     return best;
   }
 
-  const selectedNode = graphData?.nodes?.find((n) => n.id === selectedNodeId);
   const selectedImpact = selectedNode ? impactMap.get(selectedNode.id) : null;
+  const hasNodes = Boolean(graphData?.nodes?.length);
 
   return (
     <section className="panel" aria-labelledby="ripple-title">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
           <h2 id="ripple-title" style={{ fontSize: '1.04rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <GitBranch size={17} color="#a66bff" aria-hidden="true" />
-            3D IMPACT MAP
+            RELATE GRAPH INTELLIGENCE
           </h2>
+          <span className="badge badge-info" style={{ fontSize: '0.6rem' }}>
+            {graphData?.source === 'relate-graph' ? 'RELATE CYPHER' : 'GRAPH FALLBACK'}
+          </span>
           <div style={{ display: 'inline-flex', background: '#f4f1fb', borderRadius: 999, padding: 2, border: '1px solid var(--border-subtle)' }}>
             <button
               type="button"
@@ -523,11 +612,15 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
               setTriggerType(t);
               if (t === 'order' && orders[0]) setTriggerId(orders[0].orderId);
               if (t === 'vendor' && vendors[0]) setTriggerId(vendors[0].vendorId);
+              if (t === 'material' && materials[0]) setTriggerId(materials[0].materialId);
+              if (t === 'vehicle' && vehicles[0]) setTriggerId(vehicles[0].vehicleId);
             }}
             style={{ minHeight: 33, borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)', background: 'var(--bg-surface-alt)', color: 'var(--fg-primary)', fontSize: '0.74rem', padding: '0 0.45rem' }}
           >
             <option value="order">Order</option>
             <option value="vendor">Supplier</option>
+            <option value="material">Material</option>
+            <option value="vehicle">Vehicle</option>
           </select>
 
           <select
@@ -539,17 +632,30 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
             }}
             style={{ minHeight: 33, borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)', background: 'var(--bg-surface-alt)', color: 'var(--fg-primary)', fontSize: '0.74rem', padding: '0 0.45rem', maxWidth: 185 }}
           >
-            {triggerType === 'order'
-              ? orders.map((o) => (
-                  <option key={o.orderId} value={o.orderId}>
-                    {o.orderId} ({o.customer})
-                  </option>
-                ))
-              : vendors.map((v) => (
-                  <option key={v.vendorId} value={v.vendorId}>
-                    {v.name}
-                  </option>
-                ))}
+            {triggerType === 'order' &&
+              orders.map((o) => (
+                <option key={o.orderId} value={o.orderId}>
+                  {o.orderId} ({o.customer})
+                </option>
+              ))}
+            {triggerType === 'vendor' &&
+              vendors.map((v) => (
+                <option key={v.vendorId} value={v.vendorId}>
+                  {v.name}
+                </option>
+              ))}
+            {triggerType === 'material' &&
+              materials.map((m) => (
+                <option key={m.materialId} value={m.materialId}>
+                  {m.name}
+                </option>
+              ))}
+            {triggerType === 'vehicle' &&
+              vehicles.map((v) => (
+                <option key={v.vehicleId} value={v.vehicleId}>
+                  {v.name}
+                </option>
+              ))}
           </select>
 
           <button type="button" className="btn" style={{ minHeight: 33, padding: '0.2rem 0.6rem', fontSize: '0.74rem' }} onClick={() => loadGraph()}>
@@ -559,8 +665,32 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
         </div>
       </div>
 
-      {/* 3D Interactive Stage OR 2D Cytoscape Canvas (distinct keys prevent Cytoscape DOM reuse) */}
-      {viewMode === '3d' ? (
+      {/* Loading / Error / Empty States */}
+      {error && (
+        <div role="alert" className="panel-alt" style={{ borderLeft: '4px solid var(--accent-danger)', marginBottom: '0.75rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <span className="error-msg" style={{ fontSize: '0.8rem' }}>
+            <AlertTriangle size={14} /> {error}
+          </span>
+          <button type="button" className="btn" style={{ minHeight: 28, fontSize: '0.72rem' }} onClick={() => loadGraph()}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!error && loading && !hasNodes && (
+        <div className="panel-flat mono" style={{ height: 220, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '0.75rem', fontSize: '0.82rem' }}>
+          Querying Relate persistent graph...
+        </div>
+      )}
+
+      {!error && !loading && !hasNodes && (
+        <div className="panel-flat" style={{ padding: '1.25rem', textAlign: 'center', marginBottom: '0.75rem', color: 'var(--fg-muted)', fontSize: '0.84rem' }}>
+          No connected graph entities found for <strong>{triggerType}:{triggerId}</strong>.
+        </div>
+      )}
+
+      {/* 3D Interactive Stage OR 2D Cytoscape Canvas */}
+      {hasNodes && viewMode === '3d' ? (
         <div
           key="ripple-3d-wrap"
           style={{
@@ -573,10 +703,9 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
             marginBottom: '0.75rem',
           }}
         >
-          {/* 3D Camera Controls HUD */}
           <div style={{ position: 'absolute', top: 10, left: 10, right: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center', zIndex: 4, pointerEvents: 'none' }}>
             <span className="badge" style={{ background: 'rgba(23,23,23,0.88)', color: '#fff21a', borderColor: '#a66bff', pointerEvents: 'auto' }}>
-              DRAG TO ORBIT · {graphData?.nodes?.length || 0} 3D NODES
+              DRAG TO ORBIT · {graphData?.nodes?.length || 0} NODES · {graphData?.edges?.length || 0} EDGES
             </span>
             <div style={{ display: 'flex', gap: 4, pointerEvents: 'auto' }}>
               <button type="button" className="btn" style={{ minHeight: 28, padding: '0 0.45rem', fontSize: '0.7rem' }} onClick={() => setZoomFactor((z) => Math.min(1.5, Number((z + 0.15).toFixed(2))))} title="Zoom in" aria-label="Zoom in">
@@ -637,7 +766,7 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
             }}
           />
         </div>
-      ) : (
+      ) : hasNodes ? (
         <div
           key="ripple-2d-wrap"
           ref={cyContainerRef}
@@ -650,16 +779,16 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
             marginBottom: '0.75rem',
           }}
         />
-      )}
+      ) : null}
 
-      {/* Selected 3D Node Inspector + Entity Legend */}
+      {/* Selected Node Inspector + Entity Legend */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.6rem' }}>
         {selectedNode ? (
-          <div className="panel-flat" style={{ padding: '0.45rem 0.7rem', display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <div className="panel-flat" style={{ padding: '0.45rem 0.7rem', display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span className={`badge ${selectedImpact?.severityBand === 'CRITICAL' ? 'badge-high' : 'badge-info'}`} style={{ fontSize: '0.62rem' }}>
               {selectedNode.isOrigin ? 'ORIGIN' : selectedNode.type}
             </span>
-            <strong style={{ fontSize: '0.8rem' }}>{selectedNode.label}</strong>
+            <strong style={{ fontSize: '0.8rem' }}>{typeof selectedNode.label === 'object' ? (selectedNode.label?.name || selectedNode.label?.properties?.name || selectedNode.id) : selectedNode.label}</strong>
             {selectedImpact && (
               <span className="mono" style={{ fontSize: '0.7rem', color: 'var(--fg-muted)' }}>
                 Hop {selectedImpact.hopDistance} · Severity {selectedImpact.severityScore} ({selectedImpact.severityBand})
@@ -678,30 +807,114 @@ export default function RippleGraphPanel({ authReady, theme, orders = [], vendor
         </div>
       </div>
 
+      {/* Connected Relationships & Live Entity Context / Decision Lineage */}
+      {(connectedEdges.length > 0 || entityContext || contextLoading) && (
+        <div className="panel-flat" style={{ marginBottom: '0.65rem', padding: '0.65rem 0.75rem', display: 'grid', gap: '0.45rem' }}>
+          {connectedEdges.length > 0 && (
+            <div>
+              <div className="mono" style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--fg-muted)', marginBottom: 4 }}>
+                CONNECTED RELATIONSHIPS ({connectedEdges.length})
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                {connectedEdges.map((ce, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => setSelectedNodeId(ce.otherId)}
+                    className="badge badge-info"
+                    style={{ fontSize: '0.64rem', cursor: 'pointer', textTransform: 'none' }}
+                  >
+                    {ce.direction} {ce.relation} · {typeof ce.otherLabel === 'object' ? (ce.otherLabel?.name || ce.otherLabel?.properties?.name || ce.otherId) : ce.otherLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {contextLoading && (
+            <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--fg-muted)' }}>
+              Loading connected context...
+            </div>
+          )}
+
+          {!contextLoading && entityContext?.type === 'order' && entityContext.data && (
+            <div style={{ display: 'grid', gap: '0.35rem', fontSize: '0.76rem' }}>
+              <div className="mono" style={{ fontSize: '0.68rem', fontWeight: 700, color: '#5b21b6', display: 'flex', alignItems: 'center', gap: 4 }}>
+                <Layers size={12} /> ORDER DEPENDENCIES & DECISION LINEAGE
+              </div>
+              <div>
+                <strong>Materials:</strong>{' '}
+                {(entityContext.data.materials || []).map((m) => `${m.name} (avail ${m.available})`).join(', ') || 'None'}
+              </div>
+              <div>
+                <strong>Workflow Tasks:</strong>{' '}
+                {(entityContext.data.tasks || []).map((t) => `${t.step} [${t.status}]`).join(' → ') || 'None'}
+              </div>
+              {entityContext.data.lineage && (
+                <div>
+                  <strong>Decision Lineage:</strong>{' '}
+                  {entityContext.data.lineage.passport?.selectedVendorName || entityContext.data.lineage.passport?.selectedVendorId || 'Pending'}{' '}
+                  ({entityContext.data.lineage.approvals?.length || 0} approval(s),{' '}
+                  {entityContext.data.lineage.excludedVendors?.length || 0} excluded vendor(s))
+                </div>
+              )}
+            </div>
+          )}
+
+          {!contextLoading && entityContext?.type === 'supplier' && entityContext.data && (
+            <div style={{ fontSize: '0.76rem' }}>
+              <strong>Vendor Dependencies:</strong> Supplies {entityContext.data.materialsSupplied?.length || 0} material(s) ·{' '}
+              {entityContext.data.activeOrderAllocations?.length || 0} active order allocation(s) ·{' '}
+              {entityContext.data.flaggedPaymentsCount || 0} flagged/overdue payment(s)
+            </div>
+          )}
+
+          {!contextLoading && entityContext?.type === 'material' && entityContext.data && (
+            <div style={{ fontSize: '0.76rem' }}>
+              <strong>Material Contention:</strong> Used by {entityContext.data.dependentProducts?.length || 0} product(s) ·{' '}
+              {entityContext.data.competingOrders?.length || 0} competing open order(s) ({entityContext.data.competingDemandQty} units) ·{' '}
+              Available after contention: <strong>{entityContext.data.availableAfterContention}</strong>
+            </div>
+          )}
+
+          {!contextLoading && entityContext?.type === 'vehicle' && entityContext.data && (
+            <div style={{ fontSize: '0.76rem' }}>
+              <strong>Vehicle Commitments:</strong> {entityContext.data.commitments?.length || 0} scheduled/draft delivery(ies) ·{' '}
+              {entityContext.data.hasActiveConflict ? 'Active multi-order conflict detected' : 'No active conflict'}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Top Affected Areas */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
-        {(graphData?.impacts || []).slice(0, 4).map((imp) => (
-          <button
-            key={imp.nodeId}
-            type="button"
-            onClick={() => setSelectedNodeId(imp.nodeId)}
-            className="panel-flat"
-            style={{
-              padding: '0.42rem 0.65rem',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              cursor: 'pointer',
-              borderColor: selectedNodeId === imp.nodeId ? '#171717' : undefined,
-            }}
-          >
-            <span className={`badge ${imp.severityBand === 'CRITICAL' ? 'badge-high' : 'badge-info'}`} style={{ fontSize: '0.62rem' }}>
-              {imp.type}
-            </span>
-            <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>{imp.label}</span>
-          </button>
-        ))}
-      </div>
+      {hasNodes && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+          {(graphData?.impacts || []).slice(0, 4).map((imp) => (
+            <button
+              key={imp.nodeId}
+              type="button"
+              onClick={() => setSelectedNodeId(imp.nodeId)}
+              className="panel-flat"
+              style={{
+                padding: '0.42rem 0.65rem',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                cursor: 'pointer',
+                borderColor: selectedNodeId === imp.nodeId ? '#171717' : undefined,
+              }}
+            >
+              <span className={`badge ${imp.severityBand === 'CRITICAL' ? 'badge-high' : 'badge-info'}`} style={{ fontSize: '0.62rem' }}>
+                {imp.type}
+              </span>
+              <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>{imp.label}</span>
+              <span className="mono" style={{ fontSize: '0.68rem', color: 'var(--fg-muted)' }}>
+                {imp.severityScore}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
