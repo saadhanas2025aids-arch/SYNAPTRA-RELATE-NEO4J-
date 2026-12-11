@@ -136,6 +136,9 @@ export async function initRelateGraph({ dbPath } = {}) {
     let readConn = null;
 
     try {
+      if (!Database) {
+        ({ Database } = await import('@relate/relate'));
+      }
       db = Database.open(resolvedPath);
       writeConn = db.connect();
       readConn = db.connect();
