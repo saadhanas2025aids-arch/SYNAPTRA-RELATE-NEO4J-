@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import relatePkg from '@relate/relate';
-
-const { Database, RelateError, ClosedError, SyncRefusalError } = relatePkg;
+let Database = null;
+let RelateError = Error;
+let ClosedError = Error;
+let SyncRefusalError = Error;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,7 +138,9 @@ export async function initRelateGraph({ dbPath } = {}) {
 
     try {
       if (!Database) {
-        ({ Database } = await import('@relate/relate'));
+        const mod = await import('@relate/relate');
+        const relatePkg = mod.default || mod;
+        ({ Database, RelateError, ClosedError, SyncRefusalError } = relatePkg);
       }
       db = Database.open(resolvedPath);
       writeConn = db.connect();
