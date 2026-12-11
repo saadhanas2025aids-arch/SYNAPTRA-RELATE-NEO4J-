@@ -68,7 +68,8 @@ export function isRelateInitialized() {
 }
 
 export function resolveRelateDbPath(customPath) {
-  const raw = customPath ?? process.env.RELATE_DB_PATH ?? DEFAULT_RELATE_DIR;
+  const fallbackDir = process.env.VERCEL ? '/tmp/synaptra-graph' : DEFAULT_RELATE_DIR;
+  const raw = customPath ?? process.env.RELATE_DB_PATH ?? fallbackDir;
   const trimmed = String(raw || '').trim();
   if (!trimmed || trimmed === ':memory:') {
     throw new Error(
